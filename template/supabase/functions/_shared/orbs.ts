@@ -20,12 +20,22 @@ import {
   type Orb,
 } from './orb-model.ts';
 import { cronAt, cronJobs, organizeTime } from './orb-logic.ts';
+import { orbHints, orbSteps } from './orb-steps.ts';
+import { cleanReview } from './review-model.ts';
 import { DEFAULT_PERSONA } from './persona.ts';
+import { picoAction, picoState } from './pico.ts';
 import { VERSION } from './version.ts';
 import { templateList, templateOrb } from './orb-templates.ts';
 import { PX } from './px.ts';
 import { DIGEST_TIME } from './outward-model.ts';
 import { apricoKey, db, env, loadDaily, outwardRow, T } from './store.ts';
+
+/** When 回顧 is looked at each day ('' on the health template, which has no secretary routines). */
+async function reviewTime() {
+  if (env('TEMPLATE') === 'health') return '';
+  const { data } = await db.from(T('owner')).select('review').eq('id', 1).maybeSingle();
+  return cleanReview(data?.review, '2026-01-01').time;
+}
 
 export async function loadOrbs(): Promise<Orb[]> {
   const groups = (await listGroups()).map((g) => g.group_id);
@@ -82,7 +92,8 @@ export async function syncCron(orbs: Orb[]) {
   const daily = await loadDaily().catch(() => null);
   // An outward account (領航者版) has no timed secretary jobs, only its nightly customer summary.
   const out = await outwardRow().catch(() => null);
-  const jobs = out ? (out.digest === false ? [] : [{ name: 'outward', cron: cronAt(DIGEST_TIME) }]) : cronJobs(orbs, daily);
+  const review = out ? '' : await reviewTime().catch(() => '');
+  const jobs = out ? (out.digest === false ? [] : [{ name: 'outward', cron: cronAt(DIGEST_TIME) }]) : cronJobs(orbs, daily, review);
   const { error } = await db.rpc(T('cron_sync'), { jobs, url });
   if (error) console.warn('oaw cron sync failed:', error.code ?? 'unknown');
   return !error;
@@ -95,6 +106,8 @@ async function view(orbs: Orb[]) {
     persona: { default: DEFAULT_PERSONA, shared: await sharedPersona() },
     buttons: menuButtons(orbs),
     templates: templateList(),
+    // 煩惱獸 皮可: how grown it is and what food is waiting (no numbers reach the page's bar).
+    pico: await picoState(),
     // What every configured piece really does, written from its settings: { slot: { pieceId: text } }.
     real: Object.fromEntries(
       orbs.map((o) => [o.slot, Object.fromEntries(o.pieces.filter((p) => p.params).map((p) => [p.id, explainPiece(p, o)]))]),
@@ -120,6 +133,8 @@ async function askOrb(orb: Orb, answers: Record<string, unknown>, request: strin
       requestId,
       // This app waits long enough (below) for the model that thinks first.
       patient: true,
+      // 記錄 and 整理分類 are one piece here.
+      merged: true,
       // No conversation chosen yet: treat it as a group so group-only pieces can be proposed.
       target: !hasGroup(orb) && orb.targets.length ? 'me' : orb.targets.includes('me') ? 'both' : 'group',
       // 顯示介面: the AI picks one layout from this face's list (never anything else).
@@ -149,6 +164,7 @@ async function askOrb(orb: Orb, answers: Record<string, unknown>, request: strin
 export async function orbAction(action: string, body: any, requestId: string) {
   const orbs = await loadOrbs();
   if (action === 'orb_list') return view(orbs);
+  if (action.startsWith('pico_')) return { pico: await picoAction(action, body) };
   if (action === 'orb_persona') {
     // Shared 性格: a text saves the owner's edit; null goes back to the built-in default.
     const text = body.text === null ? null : String(body.text ?? '').trim().slice(0, PERSONA_MAX);
@@ -236,9 +252,11 @@ export async function orbAction(action: string, body: any, requestId: string) {
   // `proposal`: pieces the AI suggests adding or removing; shown to the owner, applied only on agreement.
   // `does`: what each piece will really do, written from its settings (not the AI's wording).
   const does = orb.pieces.map((p) => ({ id: p.id, text: explainPiece(p, orb) }));
-  // An evening reminder that goes out before the organise run cannot include what was said today.
-  const runsAt = organizeTime(orbs);
-  const early = runsAt && orb.pieces.some((p) => p.type === 'push' && p.params && !p.params.say && String(p.params.time) >= '12:00' && String(p.params.time) < runsAt);
-  if (early && !issues.length) note = `${note}${note ? '\n' : ''}提醒：整理在 ${runsAt} 才開始，比這顆光球晚上的提醒晚，所以那則提醒不會包含當天才說的內容。`.slice(0, 400);
-  return { ...(await view(orbs)), issues, note, ready: !issues.length, proposal: plan, does };
+  // 五步檢查表: what the whole orb does, written from the settings, and questions about what looks
+  // missing but breaks nothing (fixed rules). The AI's own suggestions come in `proposal`.
+  const seen = await view(orbs);
+  const names = new Map(seen.groups.map((g) => [g.id, g.name]));
+  const steps = orbSteps(orb, (t) => (t === 'me' ? '個人對話' : (names.get(t) ?? '')), Boolean(seen.persona.shared));
+  const hints = issues.length ? [] : orbHints(orb, organizeTime(orbs));
+  return { ...seen, issues, note, ready: !issues.length, proposal: plan, does, steps, hints };
 }

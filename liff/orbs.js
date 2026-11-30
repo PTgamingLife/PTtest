@@ -3,11 +3,9 @@
 // pieces to the AI, which asks back about anything missing; only a complete orb can be lit.
 import { securityMessage } from './security.js';
 import { fourthOrb } from './outward-orb.js';
-import { adjustSheet, doesList, doingCard, faceLabel, realLine, hold, planSheet, targetPicker, tray as trayView, TYPES } from './orb-extra.js';
+import { pico } from './pico.js';
+import { adjustSheet, doesList, doingCard, faceLabel, realLine, hold, planSheet, stepsSheet, targetPicker, tray as trayView, TYPES } from './orb-extra.js';
 
-const MOODS = ['m-hop', 'm-tilt', 'm-spin', 'm-pop', 'm-proud', 'm-shy', 'm-sleep', 'm-step'];
-// Moods that already have a generated expression clip (the rest are added as they are made).
-const CLIPS = { 'm-hop': { src: 'assets/moods/happy.webp', ms: 4050 } };
 const errorText = (code) =>
   ({
     pin_cancelled: '',
@@ -40,7 +38,7 @@ export async function orbsView(h, show, call) {
     pop = null,
     dirty = false,
     base = '',
-    moodTimer = 0;
+    mascot = null;
   const targets = () => [{ id: 'me', name: '個人對話（我和秘書）' }, ...state.groups.map((g) => ({ id: g.id, name: `群組：${g.name}` }))];
   // Every conversation an orb serves, as short names.
   const where = (o) => (o.targets ?? [o.target]).map((id) => targets().find((t) => t.id === id)?.name.replace(/^群組：|（.*$/g, '')).filter(Boolean).join('、');
@@ -63,7 +61,7 @@ export async function orbsView(h, show, call) {
     );
     scrim.addEventListener('click', (e) => e.target === scrim && scrim.remove());
     stage.append(scrim);
-    const field = scrim.querySelector('textarea,input');
+    const field = scrim.querySelector('textarea,input:not(.late)');
     if (field) setTimeout(() => field.focus(), 50);
   }
   const notice = (title, text) => sheet(title, text, [['知道了', null]], [], true);
@@ -149,7 +147,6 @@ export async function orbsView(h, show, call) {
 
   /* ---------- home ---------- */
   function home() {
-    clearInterval(moodTimer);
     cur = null;
     const orbBox = h('div', { class: 'orbs' });
     state.orbs
@@ -165,33 +162,13 @@ export async function orbsView(h, show, call) {
         b.addEventListener('click', () => !held() && board(o));
         orbBox.append(b);
       });
-    const img = h('img', { alt: 'AI 秘書', src: 'assets/secretary.png' });
-    // Expression clips (transparent animated WebP) play over the still picture; moods that
-    // have no clip yet use a small CSS move instead.
-    const clip = h('img', { class: 'clip', alt: '', hidden: '' });
-    let clipTimer = 0;
-    const mood = () => {
-      const pick = MOODS[Math.floor(Math.random() * MOODS.length)];
-      clearTimeout(clipTimer);
-      img.className = '';
-      if (CLIPS[pick] && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        clip.src = ''; // setting the source again restarts the animation from its first frame
-        clip.src = CLIPS[pick].src;
-        clip.hidden = false;
-        img.style.visibility = 'hidden';
-        clipTimer = setTimeout(() => {
-          clip.hidden = true;
-          img.style.visibility = '';
-        }, CLIPS[pick].ms);
-        return;
-      }
-      clip.hidden = true;
-      img.style.visibility = '';
-      void img.offsetWidth;
-      img.className = pick;
-    };
-    moodTimer = setInterval(mood, 4200);
-    img.addEventListener('click', mood);
+    // 煩惱獸 皮可: grows with use; a tap feeds it or makes it grow (pico.js).
+    mascot?.stop();
+    mascot = pico(ui, state.pico, async (action, extra) => {
+      const r = await call(action, extra);
+      state = { ...state, ...r };
+      return r;
+    });
     const menuBtn = h('button', { class: 'btn3d ghost small', type: 'button' }, '更新 LINE 選單介面');
     menuBtn.addEventListener('click', () => publishMenu(false));
     const more = h('a', { class: 'btn3d ghost small', href: '?view=secretary' }, '更多設定');
@@ -202,7 +179,7 @@ export async function orbsView(h, show, call) {
         { class: 'view' },
         h('h1', {}, '我的 AI 秘書'),
         h('p', { class: 'sub' }, '點光球設定功能，長按可以用說的調整，或開啟、關閉。'),
-        h('div', { class: 'sky' }, orbBox, h('div', { class: 'mascot' }, img, clip)),
+        h('div', { class: 'sky' }, orbBox, mascot.el),
         doingCard(h, state.orbs, where, state.real),
         h(
           'div',
@@ -262,7 +239,7 @@ export async function orbsView(h, show, call) {
 
   /* ---------- board ---------- */
   function board(o) {
-    clearInterval(moodTimer);
+    mascot?.stop();
     // A draft only comes back onto the orb it was made from (nothing changed on the server since).
     base = JSON.stringify(o);
     const kept = draft(o.slot)?.base === base ? draft(o.slot).orb : null;
@@ -286,7 +263,7 @@ export async function orbsView(h, show, call) {
       placed: (t) => (draft(cur.slot, null), board(state.orbs.find((x) => x.slot === cur.slot)), notice(`「${t.name}」放好了`, (cur.targets.length ? '' : '請先在上面選「對話對象」。') + '看過之後按右上角「確認」就能啟動；想改哪一片，點它按「設定」。')),
       add: (type) => {
         if (type === 'command' && cur.pieces.some((p) => p.type === 'command'))
-          return notice('每顆光球只能有一個「指令」', '一顆光球只需要一個暗號，所以只能放一片「指令」拼圖。');
+          return notice('每顆光球只能有一個「指令」', '一顆光球只需要一個指令的字，所以只能放一片「指令」拼圖。');
         if (cur.pieces.length >= 12) return notice('拼圖太多了', '一顆光球最多放 12 片拼圖。');
         const n = cur.pieces.length;
         addPiece(type, '', 0.22 + (n % 3) * 0.28, 0.2 + (Math.floor(n / 3) % 3) * 0.3);
@@ -441,7 +418,7 @@ export async function orbsView(h, show, call) {
     dirty = false;
     plane();
     const first = r.issues[0];
-    if (!first) return summary(r.note, r.does);
+    if (!first) return summary(r);
     const more = r.issues.length > 1 ? `（還有 ${r.issues.length - 1} 項）` : '';
     const box = h('div', { class: 'issue' }, first.text);
     const piece = cur.pieces.find((p) => p.id === first.piece);
@@ -468,25 +445,30 @@ export async function orbsView(h, show, call) {
       ], [box], true);
     sheet('還差一步', null, [['知道了', null]], [box], true);
   }
-  function summary(note, does = []) {
-    const linked = new Set(cur.links.flat());
-    const alone = cur.pieces.filter((p) => cur.pieces.length > 1 && !linked.has(p.id)).map((p) => TYPES[p.type][0]);
-    // Under each piece: what it will really do, written by the program from its settings.
-    const real = new Map(does.map((d) => [d.id, d.text]));
-    const list = h('ul', {}, cur.pieces.map((p) => h('li', {}, h('b', {}, TYPES[p.type][0]), `：${p.text}`, real.get(p.id) ? h('small', {}, `會做：${real.get(p.id)}`) : null)));
-    // The AI must say what it cannot do; show that part where it cannot be missed.
-    const cannot = /做不到/.test(note || '');
+  // 五步檢查表 before lighting: an answer or an accepted suggestion becomes a piece and is checked again.
+  function summary(r) {
     const slot = cur.slot;
-    sheet(cannot ? 'AI 整理好了，但有做不到的部分' : 'AI 整理好了', cannot ? null : note || null, [
-      [cur.on ? '更新光球' : '啟動光球', async () => {
-        const r = await server('orb_toggle', { slot, on: true });
-        if (!r) return;
+    const place = (type, text) => {
+      const [n, last] = [cur.pieces.length, cur.pieces.at(-1)];
+      const id = addPiece(type, text, 0.22 + (n % 3) * 0.28, 0.2 + (Math.floor(n / 3) % 3) * 0.3);
+      if (last) cur.links.push([last.id, id]);
+    };
+    stepsSheet(ui, cur, r, {
+      start: async () => {
+        const t = await server('orb_toggle', { slot, on: true });
+        if (!t) return;
         if (menuChanged()) await publishMenu(true);
         home();
-        if (r.timed === false) notice('光球已啟動', '定時功能（定時提醒、統計截止）暫時無法排程，其他功能正常。請稍後再開關一次光球，或聯絡專員。');
-      }],
-      ['再調整', null, 'ghost'],
-    ], [cannot ? h('div', { class: 'issue' }, note) : null, h('div', { class: 'good' }, list), alone.length ? h('p', {}, `「${alone.join('、')}」沒有和其他拼圖連結，會各自獨立運作。`) : null], true);
+        if (t.timed === false) notice('光球已啟動', '定時功能（定時提醒、統計截止）暫時無法排程，其他功能正常。請稍後再開關一次光球，或聯絡專員。');
+      },
+      answer: (hint, text) => {
+        const p = cur.pieces.find((x) => x.id === hint.edit);
+        if (p) (p.text = `${p.text}；${text}`.slice(0, 200)), (p.params = null);
+        else place(hint.add, text);
+        check({});
+      },
+      accept: (sug) => (place(sug.type, sug.text), check({})),
+    });
   }
 
   window.addEventListener('resize', () => cur && lines());
