@@ -1,7 +1,9 @@
-// ?view=design — 介面設計中心 (領航者版). Top: a live LINE preview (welcome card, the reply of
+// ?view=design — 設計中心 (領航者版). Top: a live LINE preview (welcome card, the reply of
 // the cell you tap, the real rich menu drawing). Bottom: a conversation with the AI that
 // edits a draft. Nothing goes live until 套用並發布 (PIN).
+import { takePositioning } from './positioning.js';
 import { securityMessage } from './security.js';
+import { pageTools } from './design-page.js';
 
 const SUGGESTIONS = ['選單改成 6 格', '換一組暖色系的配色', '選單形狀改成拱門', '卡片簡潔一點', '卡片放大一點', '第 2 格改成「菜單」', '歡迎訊息寫得親切一點'];
 const MAX_FILE = 5 * 1024 * 1024; // what the owner may pick
@@ -9,7 +11,7 @@ const MAX_SEND = 430 * 1024; // what is stored after shrinking
 const errorText = (code) =>
   ({
     pin_cancelled: '',
-    navigator_required: '介面設計中心是領航者版的功能。在這個官方帳號的聊天室輸入 Aprico 給你的解鎖碼，就能開啟。',
+    navigator_required: '設計中心是領航者版的功能。在這個官方帳號的聊天室輸入 Aprico 給你的解鎖碼，就能開啟。',
     points_insufficient: '本月 AI 額度已用完，暫時無法修改。',
     rate_limited: '操作太頻繁了，請一分鐘後再試。',
     design_failed: 'AI 這次沒有改成功，請換個說法再試一次。',
@@ -60,7 +62,7 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
     opened = await call('design_open');
   } catch (e) {
     return stage.append(
-      h('h1', {}, '介面設計中心'),
+      h('h1', {}, '設計中心'),
       h('p', { class: 'd-note' }, errorText(e.message)),
       h('a', { class: 'btn3d ghost', href: '?view=orbs' }, '回我的 AI 秘書'),
     );
@@ -131,6 +133,7 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
       return p;
     });
   }
+  let wasPaging = false;
   function render() {
     const colours = themes[draft.theme];
     title.textContent = draft.oaName || '官方帳號';
@@ -140,14 +143,47 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
       const label = c.label || `功能 ${shown + 1}`;
       chat.append(h('div', { class: 'tap' }, label));
       const body = c.action === 'full' ? '（打開會員頁面）' : c.action === 'web' ? `（打開網頁）${c.content}` : c.content || draft.failure;
-      chat.append(c.format === 'card' || c.action !== 'message' ? card(label, body, colours[shown % 4], true) : h('div', { class: 'bubble' }, body));
+      // A one-page site is shown as the page itself, with its picture buttons.
+      if (pages.isPage(shown)) {
+        const back = h('button', { class: 'chip d-menu-back', type: 'button' }, '← 回選單預覽');
+        back.addEventListener('click', () => ((shown = null), render()));
+        chat.append(pages.preview(shown, busy), back);
+      } else chat.append(c.format === 'card' || c.action !== 'message' ? card(label, body, colours[shown % 4], true) : h('div', { class: 'bubble' }, body));
     }
-    chat.scrollTop = chat.scrollHeight;
+    // While a page is previewed it takes the whole phone; the menu comes back with 回選單預覽.
+    const paging = Boolean(chat.querySelector('.d-page'));
+    canvas.hidden = paging;
+    if (paging !== wasPaging || !paging) chat.scrollTop = paging ? chat.querySelector('.tap').offsetTop - 6 : chat.scrollHeight;
+    wasPaging = paging;
     drawMenu(canvas, { ...draft, colors: colours, fills: fills(canvas.getContext('2d')) }, draft.shape ?? 0);
     undo.disabled = busy || !history.length;
     reset.disabled = apply.disabled = busy || !dirty();
     sendBtn.disabled = input.disabled = pick.disabled = busy;
   }
+  // One-page sites: the preview and the picture slots (upload or AI) live in design-page.js.
+  let afterPick = null;
+  const pages = pageTools({
+    h,
+    call,
+    say,
+    log,
+    input,
+    draft: () => draft,
+    change,
+    colours: () => themes[draft.theme],
+    busy: (on) => ((busy = on), render()),
+    src: (name) => picture(name)?.src ?? null,
+    pickFile: (then) => ((afterPick = then), file.click()),
+    store: async (blob) => {
+      const small = await shrink(blob);
+      const { name } = await call('design_upload', { image: await base64(small) });
+      const img = new Image();
+      img.src = URL.createObjectURL(small);
+      await img.decode();
+      pictures.set(name, img);
+      return name;
+    },
+  });
   canvas.addEventListener('click', (e) => {
     const r = canvas.getBoundingClientRect();
     const x = ((e.clientX - r.left) / r.width) * 1200,
@@ -172,8 +208,12 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
       if (JSON.stringify(r.config) !== JSON.stringify(draft)) {
         history.push(JSON.stringify(draft));
         if (history.length > 30) history.shift();
+        const before = draft;
         draft = r.config;
         if (shown != null && shown >= draft.grid) shown = null;
+        // A page the AI just wrote is opened in the preview.
+        const made = draft.cells.findIndex((c, i) => i < draft.grid && c.content !== before.cells[i].content && pages.isPage(i));
+        if (made >= 0) shown = made;
       }
       say(r.summary || '已經改好了。');
       if (draft.card.head === 'image' && !draft.card.hero) say('卡片上方還沒有圖片，按左邊的 🖼 選一張照片就會放上去。');
@@ -186,9 +226,11 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
     render();
   }
   // Pictures are placed by the owner, not by the AI: pick → shrink → store → choose where.
-  pick.addEventListener('click', () => file.click());
+  pick.addEventListener('click', () => ((afterPick = null), file.click()));
   file.addEventListener('change', async () => {
     const f = file.files[0];
+    const slotPick = afterPick; // set when a page's picture slot asked for the photo
+    afterPick = null;
     file.value = '';
     if (!f || busy) return;
     if (!f.type.startsWith('image/')) return say('請選一張圖片。', 'ai warn');
@@ -206,6 +248,10 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
       await img.decode();
       pictures.set(name, img);
       wait.remove();
+      if (slotPick) {
+        busy = false;
+        return slotPick(name);
+      }
       const where = h('div', { class: 'm ai' }, '圖片收到了，要放在哪裡？');
       const row = h('div', { class: 'd-where' });
       const place = (text, edit, done) => {
@@ -265,6 +311,8 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
           if (image.length * 0.75 <= 950000) break;
         }
       await call('design_apply', { config: draft, image, type });
+      // 事業官方帳號: the owner keeps their own menu (with 設計中心 and 管理頁).
+      await (await import('./owner-menu.js')).syncOwnerMenu(call, { ...draft, colors: themes[draft.theme] }, drawMenu, canvas);
       saved = JSON.stringify(draft);
       history = [];
       say('✅ 已經發布，好友現在看到的就是這個版本。');
@@ -277,7 +325,7 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
   });
 
   stage.append(
-    h('div', { class: 'd-top' }, h('a', { class: 'd-back', href: '?view=orbs', 'aria-label': '回我的 AI 秘書' }, '←'), h('h1', {}, '介面設計中心'), h('span', {}, '領航者版')),
+    h('div', { class: 'd-top' }, h('a', { class: 'd-back', href: '?view=orbs', 'aria-label': '回上一頁' }, '←'), h('h1', {}, '設計中心'), h('span', {}, '領航者版')),
     h('section', { class: 'd-phone', 'aria-label': 'LINE 預覽' }, h('header', {}, h('i', {}), title), chat, canvas),
     h(
       'section',
@@ -299,4 +347,7 @@ export async function designView(h, show, call, drawMenu, menuAreas) {
   );
   say('嗨，我來幫你改介面。直接說想改什麼，上面的預覽會跟著變；滿意了再按「套用並發布」。');
   render();
+  // 定位 6 題 from the manage page: asked once, as the owner's first message here.
+  const positioning = takePositioning();
+  if (positioning) send(positioning);
 }

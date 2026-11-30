@@ -5,6 +5,7 @@ import { lineClient, statelessToken, verifyIdToken } from '../_shared/line.ts';
 import {
   apricoKey,
   env,
+  IMAGE_BASE,
   loadConfig,
   member,
   ownerId,
@@ -24,10 +25,20 @@ import { orbMenu } from '../_shared/orb-model.ts';
 import { buildIcs, icsLinks, sameToken } from '../_shared/ics.ts';
 import { calendarAction } from '../_shared/calendar.ts';
 import { voiceOwner, voiceTurn } from '../_shared/voice.ts';
-import { decodeJpeg, designChat, designOpen, designUpload, jpegSize } from '../_shared/design.ts';
+import { dailyAction } from '../_shared/daily.ts';
+import { fitResult } from '../_shared/fit.ts';
+import { divineAction } from '../_shared/divine.ts';
+import { studyEdit, studyView } from '../_shared/study.ts';
+import { decodeJpeg, designChat, designImage, designOpen, designUpload, jpegSize } from '../_shared/design.ts';
 import { validateConfig } from '../_shared/logic.ts';
 import { db, T } from '../_shared/store.ts';
 import { acceptLink, aprLink, createLink, listLinks, pullInbox } from '../_shared/links.ts';
+import { afterStatus, STATUS_BODY } from '../_shared/pair.ts';
+import { isOutward, outwardAction, outwardFeed } from '../_shared/outward.ts';
+import { outwardMenus } from '../_shared/outward-menu.ts';
+import { announceIn, broadcastAction } from '../_shared/broadcast.ts';
+import { bookingAction, bookingSend, publicFeatures, saveFeatures } from '../_shared/booking.ts';
+import { scratchAction, scratchPlay } from '../_shared/scratch.ts';
 import {
   APRICO_PAGES,
   DEFAULT_SUBSCRIBE_URL,
@@ -44,6 +55,7 @@ type Quota = {
   extraTwdLeft?: number;
   paidUntil?: string;
   plan?: 'navigator' | 'secretary';
+  navigatorMember?: boolean;
   /** The newest released version, as Aprico reports it ('' when it does not say). */
   latest?: string;
 };
@@ -58,17 +70,20 @@ async function quota(): Promise<Quota> {
     const res = await fetch(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-      body: '{}',
+      body: STATUS_BODY,
       signal: AbortSignal.timeout(5000),
     });
     const q = res.ok ? await res.json() : null;
+    await afterStatus(q);
     const plan = q?.plan === 'navigator' ? 'navigator' : 'secretary';
+    const navigatorMember = q?.navigatorMember === true; // the owner is on the 領航者版
     const latest = /^\d{4}\.\d{2}\.\d{2}(\.\d+)?$/.test(q?.latest ?? '') ? (q.latest as string) : '';
     if (q?.paid !== true) return { paid: false, plan, latest };
     return {
       paid: true,
       plan,
       latest,
+      navigatorMember,
       percentLeft: Math.max(0, Math.min(100, Number(q.percentLeft) || 0)),
       extraTwdLeft: Math.max(0, Number(q.extraTwdLeft) || 0),
       paidUntil: typeof q.paidUntil === 'string' ? q.paidUntil : '',
@@ -119,7 +134,7 @@ Deno.serve(async (req) => {
     const since = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
     const { data } = await db
       .from(T('records'))
-      .select('id,day,time,title')
+      .select('id,day,time,title,place')
       .eq('kind', 'event')
       .gte('day', since)
       .order('day', { ascending: true })
@@ -161,7 +176,7 @@ Deno.serve(async (req) => {
         owner,
         messages,
       );
-    const n = owner ? await pullInbox(push).catch(() => 0) : 0;
+    const n = owner ? await pullInbox(push, announceIn).catch(() => 0) : 0;
     return respond({ ok: true, received: n });
   }
   let user;
@@ -182,7 +197,11 @@ Deno.serve(async (req) => {
         await upsertMember(user.sub, user.name);
         card = await member(user.sub);
       }
-      return respond({ config: publicConfig(config), member: card, isOwner });
+      // 領航者版 事業官方帳號: the owner's page is the manage page, not the orbs.
+      const outward = isOwner && (await isOutward());
+      // 格子功能 (事業官方帳號): which cells open the booking form or 今日卜卦.
+      const extra = await publicFeatures();
+      return respond({ config: publicConfig(config), member: card, isOwner, imageBase: IMAGE_BASE, ...(outward ? { outward } : {}), ...(extra ?? {}) });
     }
     // Owner PIN and pending proposal (applied here after the PIN when one is set).
     if (typeof body.action === 'string' && body.action.startsWith('pin_')) {
@@ -215,13 +234,15 @@ Deno.serve(async (req) => {
       const line = lineClient(await statelessToken(env('LINE_MSG_ID'), env('LINE_MSG_SECRET')));
       return respond(await showData(orb, user.sub, line, body, `show-${crypto.randomUUID()}`));
     }
-    if (['orb_list', 'orb_save', 'orb_check', 'orb_toggle', 'orb_persona', 'orb_plan', 'orb_apply'].includes(body.action)) {
+    if (['orb_list', 'orb_save', 'orb_check', 'orb_toggle', 'orb_persona', 'orb_plan', 'orb_apply', 'orb_template'].includes(body.action)) {
       if (!isOwner) return respond({ error: 'owner_only' }, 403);
       await guardOwner(user.sub, body.action !== 'orb_list');
       const out = await orbAction(body.action, body, `orb-${crypto.randomUUID()}`);
-      return respond(body.action === 'orb_list' ? { ...out, plan: (await quota()).plan ?? 'secretary' } : out);
+      if (body.action !== 'orb_list') return respond(out);
+      const q = await quota();
+      return respond({ ...out, plan: q.plan ?? 'secretary', navigatorMember: q.navigatorMember === true });
     }
-    if (['design_open', 'design_chat', 'design_upload', 'design_apply'].includes(body.action)) {
+    if (['design_open', 'design_chat', 'design_upload', 'design_apply', 'design_image'].includes(body.action)) {
       // 領航者版 only. Drafting needs an unlocked owner; going live needs the PIN.
       if (!isOwner) return respond({ error: 'owner_only' }, 403);
       await guardOwner(user.sub, body.action === 'design_apply');
@@ -230,6 +251,7 @@ Deno.serve(async (req) => {
       if (body.action === 'design_chat')
         return respond(await designChat(body.request, body.config));
       if (body.action === 'design_upload') return respond(await designUpload(body.image));
+      if (body.action === 'design_image') return respond(await designImage(body));
       const next = validateConfig(body.config);
       // A menu with photos is sent as JPEG so it stays under LINE's 1 MB limit.
       const jpeg = body.type === 'jpeg';
@@ -247,10 +269,10 @@ Deno.serve(async (req) => {
       await line.call(`/v2/bot/user/${user.sub}/richmenu`, undefined, 'DELETE').catch(() => null);
       return respond({ ok: true, richMenuId: id });
     }
-    if (body.action === 'cal_month' || body.action === 'cal_delete') {
+    if (['cal_month', 'cal_delete', 'cal_add', 'cal_edit'].includes(body.action)) {
       if (!isOwner) return respond({ error: 'owner_only' }, 403);
       // Looking needs an unlocked owner; removing an entry needs the PIN.
-      await guardOwner(user.sub, body.action === 'cal_delete');
+      await guardOwner(user.sub, body.action !== 'cal_month');
       return respond(await calendarAction(body.action, body));
     }
     if (body.action === 'orb_menu_publish') {
@@ -270,6 +292,59 @@ Deno.serve(async (req) => {
       );
       if (!mine) await line.call(`/v2/bot/user/${user.sub}/richmenu`, undefined, 'DELETE').catch(() => null);
       return respond({ ok: true, richMenuId: id });
+    }
+    if (['study_view', 'study_delete', 'study_flag'].includes(body.action)) {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      if (body.action === 'study_view') return respond(await studyView());
+      await guardOwner(user.sub, false);
+      return respond(await studyEdit(body));
+    }
+    if (body.action === 'divine_get' || body.action === 'divine_cast') {
+      if (isOwner) return respond(await divineAction(body.action));
+      // A customer may cast only on a 事業官方帳號 whose menu offers 今日卜卦.
+      if (!(await publicFeatures())?.features.includes('divine')) return respond({ error: 'owner_only' }, 403);
+      return respond(await divineAction(body.action, user.sub));
+    }
+    if (body.action === 'booking_send') return respond(await bookingSend(user.sub, body));
+    if (body.action === 'scratch_get' || body.action === 'scratch_draw') return respond(await scratchPlay(body.action, user.sub));
+    if (['scratch_list', 'scratch_redeem', 'scratch_reset'].includes(body.action)) {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      await guardOwner(user.sub, body.action === 'scratch_reset');
+      return respond(await scratchAction(body.action, body));
+    }
+    if (['booking_list', 'booking_done', 'outward_features'].includes(body.action)) {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      await guardOwner(user.sub, body.action !== 'booking_list');
+      return respond(body.action === 'outward_features' ? await saveFeatures(body) : await bookingAction(body.action, body));
+    }
+    if (body.action === 'fit_result') {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      return respond(await fitResult());
+    }
+    if (typeof body.action === 'string' && body.action.startsWith('broadcast_')) {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      // Sending to every friend, and changing how often, need the PIN; looking and testing do not.
+      await guardOwner(user.sub, ['broadcast_send', 'broadcast_daily'].includes(body.action));
+      return respond(await broadcastAction(body.action, body));
+    }
+    if (body.action === 'outward_feed') {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      return respond(await outwardFeed());
+    }
+    if (body.action === 'outward_menus') {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      await guardOwner(user.sub, false);
+      return respond(await outwardMenus(user.sub, decodePng(body.image), decodePng(body.ownerImage), body.republish === true));
+    }
+    if (body.action === 'outward_get' || body.action === 'outward_save') {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      await guardOwner(user.sub, body.action === 'outward_save');
+      return respond(await outwardAction(body.action, body));
+    }
+    if (body.action === 'daily_get' || body.action === 'daily_save') {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      await guardOwner(user.sub, false);
+      return respond(await dailyAction(body.action, body));
     }
     if (body.action === 'voice_link' || body.action === 'voice_reset') {
       if (!isOwner) return respond({ error: 'owner_only' }, 403);

@@ -20,6 +20,8 @@ import { PX } from '../_shared/px.ts';
 import { healthEnabled, healthChat } from '../_shared/health-chat.ts';
 import { applyProposal, healthSnapshot, settingsReply } from '../_shared/owner-settings.ts';
 import { privateSecretary, guardOwner, ownerLocked } from '../_shared/guard.ts';
+import { announceAsk, announcePostback } from '../_shared/announce.ts';
+import { outwardFollow, outwardText, outwardWelcome, welcomeOwner } from '../_shared/outward.ts';
 import { bindNamedGroup, groupPostback, groupText, ownerGroupSend } from '../_shared/groups.ts';
 import { gotIt } from '../_shared/persona.ts';
 import { loadOrbs, sharedPersona } from '../_shared/orbs.ts';
@@ -50,6 +52,9 @@ import {
   takePending,
   upsertMember,
 } from '../_shared/store.ts';
+import { ownerCommand, ownerFile } from '../_shared/files.ts';
+import { studyPostback } from '../_shared/study.ts';
+import { nightAnswer } from '../_shared/daily.ts';
 
 /** Aprico app API: '' = secretary reply, 'design' = config edit, 'settings' = owner message. */
 async function aprico(route: '' | 'design' | 'settings' | 'unlock', body: unknown) {
@@ -65,7 +70,8 @@ async function aprico(route: '' | 'design' | 'settings' | 'unlock', body: unknow
   return { status: res.status, data: res.ok ? await res.json() : null };
 }
 
-const RECORDED = '今晚 9 點會幫你整理成行程、帳務和待辦。';
+const lineToken = () => statelessToken(env('LINE_MSG_ID'), env('LINE_MSG_SECRET'));
+const RECORDED = '今晚會幫你整理成行程、帳務和待辦。';
 
 /**
  * Groups: the owner says 綁定群組 once; after that every text line is kept for the nightly
@@ -123,6 +129,7 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
     }
     const profile = await line.profile(userId).catch(() => ({ displayName: '' }));
     await upsertMember(userId, profile.displayName ?? '');
+    await outwardFollow();
     if (config.welcome) await reply(noticeCard(config.oaName || '歡迎', config.welcome));
     return;
   }
@@ -152,6 +159,10 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
         return void (await reply(noticeCard('沒有送出', sendErrorText((e as Error).message))));
       }
     }
+    const study = ownerNow === userId ? await studyPostback(data) : null;
+    if (study) return void (await reply(...study));
+    const announce = ownerNow === userId ? await announcePostback(data, userId) : null;
+    if (announce) return void (await reply(announce));
     if (
       ownerNow === userId &&
       (await groupPostback(data, userId, reply, line, String(event.webhookEventId ?? '')))
@@ -175,9 +186,18 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
     if (index >= 0) await reply(cellMessage(config, index, IMAGE_BASE));
     return;
   }
+  // Files from the owner: study material (學習資料) or exported chats (適合功能); see files.ts.
+  if (event.type === 'message' && event.message?.type === 'file') {
+    if ((await ownerId()) !== userId) return;
+    const card = await ownerFile(event.message, await lineToken());
+    return void (card && (await reply(card)));
+  }
   if (event.type !== 'message' || event.message?.type !== 'text') return;
 
   const owner = await ownerId();
+  if (await outwardText(event.message.text.trim(), config, owner, userId, reply, line)) return;
+  if (owner === userId && (await announceAsk(event.message.text, userId, reply))) return;
+  if (owner === userId && (await ownerCommand(event.message.text.trim(), event.replyToken, userId, line, await lineToken()))) return;
   // 「傳給設計部：…」 to a linked account: confirm first, then seal and send.
   if (owner === userId && /^傳給/.test(event.message.text.trim())) {
     const links = await listLinks().catch(() => []);
@@ -207,8 +227,8 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
       data?.plan === 'navigator'
         ? noticeCard(
             '🧭 領航者版已解鎖',
-            '現在可以用介面設計中心修改介面、設計卡片，並把設計好的光球發給連結的秘書帳號。',
-            liff ? { label: '打開介面設計中心', uri: `${liff}?view=design` } : undefined,
+            '現在可以用設計中心修改介面、設計卡片，並把設計好的光球發給連結的秘書帳號。',
+            liff ? { label: '打開設計中心', uri: `${liff}?view=design` } : undefined,
           )
         : noticeCard(
             '解鎖碼無效',
@@ -223,7 +243,7 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
   // 「發到群組：…」: an announcement to a bound group, confirmed before it is sent.
   if (
     owner === userId &&
-    /^發到/.test(event.message.text.trim()) &&
+    /^(發到|跨組公告)/.test(event.message.text.trim()) &&
     (await ownerGroupSend(
       event.message.text,
       userId,
@@ -274,8 +294,9 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
     }
     if (!healthEnabled()) {
       // 秘書版: no questionnaire. The four-cell menu belongs to the owner alone.
-      await line.linkMenuByName(userId, `${PX}-main`).catch(() => false);
-      await reply(welcomeOwner(owner ? 'AI 秘書已重新連接。' : '你已是這個帳號的管理者，AI 秘書也啟用了。'));
+      const outward = await outwardWelcome(); // 領航者版 事業官方帳號: no private menu for the owner
+      if (!outward) await line.linkMenuByName(userId, `${PX}-main`).catch(() => false);
+      await reply(outward ?? welcomeOwner(owner ? 'AI 秘書已重新連接。' : '你已是這個帳號的管理者，AI 秘書也啟用了。'));
       return;
     }
     await line.linkMenuByName(userId, `${PX}-owner`).catch(() => false);
@@ -386,6 +407,8 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
     case 'fallback':
       // The owner's own free text is a note for the nightly digest.
       if (owner === userId) {
+        // 晚間關心: while tonight's questions are open, the owner's words are the answers.
+        if (await nightAnswer(event, userId, line)) return;
         // Plain words can also be a settings request (「週報不要發給我」); ask Aprico first.
         const snap = await healthSnapshot();
         const { status, data } = await aprico('settings', {
@@ -451,16 +474,6 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
   }
 }
 
-/** 秘書版: after connecting, one card that opens the orb page. */
-function welcomeOwner(text: string) {
-  const liff = env('LIFF_URL');
-  return noticeCard(
-    '✅ 連接完成',
-    `${text}\n\n第一顆光球已經幫你開好行事曆秘書：直接跟我說行程，我就會記下來。輸入「行事曆」可以隨時查看。`,
-    liff ? { label: '打開秘書', uri: `${liff}?view=orbs` } : undefined,
-  );
-}
-
 Deno.serve(async (req) => {
   if (req.method !== 'POST') return new Response('not found', { status: 404 });
   const body = await req.text();
@@ -474,8 +487,7 @@ Deno.serve(async (req) => {
     return new Response('bad request', { status: 400 });
   }
   if (!events.length) return new Response('ok'); // LINE "Verify" sends no events.
-  const token = await statelessToken(env('LINE_MSG_ID'), env('LINE_MSG_SECRET'));
-  const line = lineClient(token);
+  const line = lineClient(await lineToken());
   for (const event of events.slice(0, 20)) {
     try {
       await handle(event, line);

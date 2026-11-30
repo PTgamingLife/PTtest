@@ -165,6 +165,8 @@ alter table public.__px___records add column if not exists source_id text;
 create index if not exists __px___records_source on public.__px___records (source_id, kind, day);
 -- 備註記事「待辦勾選」: a todo the owner ticked off.
 alter table public.__px___records add column if not exists done boolean not null default false;
+-- 行程的地點 (a venue or address in the owner's words); '' when none was said.
+alter table public.__px___records add column if not exists place text not null default '';
 -- Who said each line (LINE user id), for 統計.
 alter table public.__px___messages add column if not exists sender text;
 create index if not exists __px___messages_source on public.__px___messages (source_id, sent_at);
@@ -258,3 +260,63 @@ grant select, insert, update, delete on public.__px___h_profile, public.__px___h
 -- and the talk in progress (turns so far and a change waiting for the owner's yes).
 alter table public.__px___owner add column if not exists voice_token text;
 alter table public.__px___owner add column if not exists voice jsonb;
+
+-- 學習拼圖: one row per uploaded study material. `course` holds every question (written once
+-- by the AI when it was uploaded); `log` holds the owner's answers. One course is active at a
+-- time; others wait as 'queued'.
+create table if not exists public.__px___study (
+  id bigint generated always as identity primary key,
+  title text not null,
+  status text not null check (status in ('active', 'queued', 'done')),
+  start_day date not null,
+  course jsonb not null,
+  log jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+alter table public.__px___study enable row level security;
+revoke all on public.__px___study from public, anon, authenticated;
+grant select, insert, update, delete on public.__px___study to service_role;
+
+-- 每日關心: the owner's settings for the morning briefing and the evening questions
+-- ({ morning: { on, time }, night: { on, time } }); null = the defaults (both on).
+alter table public.__px___owner add column if not exists daily jsonb;
+-- 領航者版 事業官方帳號: the owner's settings for customers ({ ai, cap }); null on any other account.
+alter table public.__px___owner add column if not exists outward jsonb;
+-- 事業官方帳號 預約表單: requests from customers; the owner answers them personally.
+create table if not exists public.__px___bookings (
+  id uuid primary key default gen_random_uuid(),
+  line_user_id text not null,
+  name text not null,
+  phone text not null default '',
+  day date not null,
+  time text not null,
+  people int not null check (people between 1 and 99),
+  note text not null default '',
+  done boolean not null default false,
+  created_at timestamptz not null default now()
+);
+create index if not exists __px___bookings_day_idx on public.__px___bookings (done, day);
+alter table public.__px___bookings enable row level security;
+revoke all on public.__px___bookings from public, anon, authenticated;
+grant select, insert, update, delete on public.__px___bookings to service_role;
+-- 事業官方帳號 今日卜卦: each customer's own hexagrams (the owner's stay in the owner row).
+alter table public.__px___members add column if not exists divine jsonb;
+-- 事業官方帳號 刮刮樂: one row per card. (customer, round, slot) is unique, so a card is drawn once.
+create table if not exists public.__px___scratch (
+  id uuid primary key default gen_random_uuid(),
+  line_user_id text not null,
+  round int not null,
+  slot text not null,
+  prize text not null default '',
+  code text not null default '',
+  redeemed boolean not null default false,
+  created_at timestamptz not null default now(),
+  unique (line_user_id, round, slot)
+);
+create index if not exists __px___scratch_round_idx on public.__px___scratch (round, created_at desc);
+alter table public.__px___scratch enable row level security;
+revoke all on public.__px___scratch from public, anon, authenticated;
+grant select, insert, update, delete on public.__px___scratch to service_role;
+
+-- 卜卦拼圖: the owner's hexagram of each day (lines 6-9 and the coins), last 30 days.
+alter table public.__px___owner add column if not exists divine jsonb;
